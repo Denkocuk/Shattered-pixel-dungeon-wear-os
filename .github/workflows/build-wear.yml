@@ -17,9 +17,6 @@ on:
         description: "Pinned original game version"
         required: false
         default: "v4.0.3"
-        description: "Branch, tag or commit of the original game (empty = default branch)"
-        required: false
-        default: ""
 
 jobs:
   build-wear-debug:
