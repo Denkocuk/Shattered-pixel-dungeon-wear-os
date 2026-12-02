@@ -1,0 +1,200 @@
+name: Build Wear OS APK
+
+# Phone-friendly build: this repository only needs two things:
+#   1) wear-overlay.zip   (the watch module + patch, in the repo root)
+#   2) this workflow file (.github/workflows/build-wear.yml)
+# The original game source is downloaded from its public GitHub repository during the run,
+# the overlay is applied to that copy only, checked, and then :wear:assembleDebug is run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Original game repository (leave as is)"
+        required: false
+        default: "00-Evan/shattered-pixel-dungeon"
+      upstream_ref:
+        description: "Branch, tag or commit of the original game (empty = default branch)"
+        required: false
+        default: ""
+
+jobs:
+  build-wear-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Check out this repository (overlay + workflow)
+        uses: actions/checkout@v4
+        with:
+          path: this
+
+      - name: Check out the original game source (unchanged copy)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.upstream_repo || '00-Evan/shattered-pixel-dungeon' }}
+          ref: ${{ inputs.upstream_ref }}
+          path: game
+
+      - name: Unpack the overlay
+        run: |
+          set -euo pipefail
+          OVERLAY=$(find "$GITHUB_WORKSPACE/this" -maxdepth 2 -name wear-overlay.zip | head -n 1)
+          if [ -z "$OVERLAY" ]; then
+            echo "::error::wear-overlay.zip was not found in your repository. Upload it to the repository root."
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/overlay" && mkdir -p "$RUNNER_TEMP/overlay"
+          unzip -q "$OVERLAY" -d "$RUNNER_TEMP/overlay"
+          test -f "$RUNNER_TEMP/overlay/core-changes.patch"
+          test -f "$RUNNER_TEMP/overlay/new-files/wear/build.gradle"
+          test -f "$RUNNER_TEMP/overlay/new-files/core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/WatchMode.java"
+          echo "Overlay unpacked from: $OVERLAY"
+
+      - name: Check the original source is what the overlay expects
+        working-directory: game
+        run: |
+          set -euo pipefail
+          test -f settings.gradle
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -d core && test -d SPD-classes && test -d android
+          if grep -q "wear" settings.gradle; then
+            echo "::error::The source already contains a wear module, refusing to apply the overlay twice"
+            exit 1
+          fi
+          echo "Original commit: $(git rev-parse HEAD)"
+          grep -E "appVersionName|appVersionCode|appAndroidCompileSDK" build.gradle
+          if ! grep -q "appVersionCode *= *932" build.gradle; then
+            echo "::warning::The overlay was written for game version 4.0.3 (code 932); this source is different. The patch check below decides if it still fits."
+          fi
+          echo "--- patch dry run (nothing is changed yet) ---"
+          if ! patch -p1 --dry-run --forward --fuzz=3 < "$RUNNER_TEMP/overlay/core-changes.patch"; then
+            echo "::error::The patch does not fit this version of the game. Run the workflow again with upstream_ref set to a version from around November 2026, or tell Claude the error."
+            exit 1
+          fi
+
+      - name: Apply the overlay
+        working-directory: game
+        run: |
+          set -euo pipefail
+          cp -r "$RUNNER_TEMP/overlay/new-files/." .
+          patch -p1 --forward --no-backup-if-mismatch --fuzz=3 < "$RUNNER_TEMP/overlay/core-changes.patch"
+
+      - name: Verify the merged project structure
+        working-directory: game
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          # 1) no rejected hunks / leftovers
+          if find . -name '*.rej' -o -name '*.orig' | grep -q .; then fail "patch left .rej/.orig files"; fi
+
+          # 2) every new file is in place
+          for f in \
+            wear/build.gradle \
+            wear/proguard-rules.pro \
+            wear/src/main/AndroidManifest.xml \
+            wear/src/main/res/values/style.xml \
+            wear/src/main/java/com/shatteredpixel/shatteredpixeldungeon/wear/WearLauncher.java \
+            wear/src/main/java/com/shatteredpixel/shatteredpixeldungeon/wear/WearPlatformSupport.java \
+            core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/WatchMode.java
+          do
+            test -f "$f" || fail "missing file after merge: $f"
+          done
+          ls wear/src/main/res/mipmap-*/ >/dev/null || fail "launcher icons missing"
+
+          # 3) the patched hooks are present
+          grep -q "include ':wear'" settings.gradle || fail "settings.gradle does not include :wear"
+          grep -q "WatchMode" core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/scenes/PixelScene.java || fail "PixelScene not patched"
+          grep -q "WatchMode" core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/scenes/GameScene.java || fail "GameScene not patched"
+          grep -q "WatchMode" core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/scenes/CellSelector.java || fail "CellSelector not patched"
+          grep -q "WatchMode" core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/windows/WndBag.java || fail "WndBag not patched"
+          grep -q "WatchMode" core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/SPDSettings.java || fail "SPDSettings not patched"
+          grep -q "maxFps" SPD-classes/src/main/java/com/watabou/noosa/Game.java || fail "Game.java not patched"
+
+          # 4) the original code is preserved: exactly these paths differ from the original commit
+          printf '%s\n' \
+            "SPD-classes/src/main/java/com/watabou/noosa/Game.java" \
+            "core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/SPDSettings.java" \
+            "core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/WatchMode.java" \
+            "core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/scenes/CellSelector.java" \
+            "core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/scenes/GameScene.java" \
+            "core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/scenes/PixelScene.java" \
+            "core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/windows/WndBag.java" \
+            "settings.gradle" \
+            "wear/" | sort > "$RUNNER_TEMP/expected.txt"
+          git status --porcelain --untracked-files=normal | sed 's/^...//' | sort > "$RUNNER_TEMP/actual.txt"
+          if ! diff "$RUNNER_TEMP/expected.txt" "$RUNNER_TEMP/actual.txt"; then
+            fail "unexpected set of changed files (see diff above)"
+          fi
+          echo "Merge OK: only the expected files changed."
+          git diff --stat
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK (accepts licenses)
+        uses: android-actions/setup-android@v3
+
+      - name: Install the Android platform named in build.gradle (best effort)
+        working-directory: game
+        run: |
+          SDK=$(grep -E "appAndroidCompileSDK *=" build.gradle | grep -oE "[0-9]+" | head -n 1)
+          echo "compileSdk = $SDK"
+          # Gradle's Android plugin downloads missing SDK parts itself, so a failure here is not fatal
+          sdkmanager "platforms;android-$SDK" || echo "sdkmanager could not install it, Gradle will try"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('game/**/*.gradle', 'game/gradle/wrapper/gradle-wrapper.properties', 'game/gradle.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build with Gradle Wrapper (:wear:assembleDebug)
+        working-directory: game
+        run: |
+          java -version
+          chmod +x gradlew
+          ./gradlew :wear:assembleDebug --stacktrace --no-daemon
+
+      - name: Check the APK
+        working-directory: game
+        run: |
+          set -euo pipefail
+          APK=$(ls wear/build/outputs/apk/debug/*.apk | head -n 1)
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+          unzip -l "$APK" | grep -E "lib/(arm64-v8a|x86_64)/" || true
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libgdx.so" || { echo "::error::arm64 libGDX native library is missing from the APK"; exit 1; }
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | tail -n 1 || true)
+          if [ -n "$AAPT2" ]; then "$AAPT2" dump badging "$APK" | grep -E "^package|sdkVersion|targetSdkVersion|uses-feature|native-code" || true; fi
+          {
+            echo "### Build finished"
+            echo "APK: \`$(basename "$APK")\` ($(du -h "$APK" | cut -f1))"
+            echo "Download it from the **Artifacts** section at the bottom of this page."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dungeon-watch-debug-apk
+          path: game/wear/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build reports (only when the build failed)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            game/wear/build/reports
+            game/core/build/reports
+          if-no-files-found: ignore
