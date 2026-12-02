@@ -13,7 +13,7 @@ on:
         description: "Original game repository (leave as is)"
         required: false
         default: "00-Evan/shattered-pixel-dungeon"
-      upstream_ref:
+      upstream_ref:default: "v4.0.3"
         description: "Branch, tag or commit of the original game (empty = default branch)"
         required: false
         default: ""
